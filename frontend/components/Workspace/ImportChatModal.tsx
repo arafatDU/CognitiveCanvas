@@ -45,7 +45,7 @@ export default function ImportChatModal({
   const [selectedTurnIndices, setSelectedTurnIndices] = useState<Set<number>>(new Set());
 
   // Destination options
-  const [createConversation, setCreateConversation] = useState(true);
+  const [createConversation, setCreateConversation] = useState(false);
   const [saveToMemory, setSaveToMemory] = useState(true);
   const [generateAiSummary, setGenerateAiSummary] = useState(false);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);

@@ -450,13 +450,13 @@ class ChatImporterService:
                     audited_metadata = []
 
             with neo4j_connector.get_session() as neo4j_session:
-                for idx, turn in enumerate(turns):
-                    u_text = turn.get("user", "").strip()
-                    a_text = turn.get("ai", "").strip()
-                    if not u_text and not a_text:
-                        continue
+                assigned_color = random.choice(PASTEL_COLORS)
 
-                    meta = audited_metadata[idx] if idx < len(audited_metadata) else None
+                if len(turns) == 1:
+                    # Single turn import
+                    u_text = turns[0].get("user", "").strip()
+                    a_text = turns[0].get("ai", "").strip()
+                    meta = audited_metadata[0] if audited_metadata else None
                     if meta:
                         summary = meta.get("summary") or self.generate_deterministic_summary(u_text, a_text)
                         keywords = meta.get("keywords") or self.extract_keywords(f"{summary} {u_text}")
@@ -480,55 +480,85 @@ class ChatImporterService:
                         sug_update = None
 
                     serialized_text = f"Summary: {summary}\nUser: {u_text}\nAI: {a_text}"
-
-                    # Generate vector embedding locally
-                    try:
-                        embedding = retrieval_service.encode_text(serialized_text)
-                    except Exception as e:
-                        logger.warning(f"Embedding generation warning: {e}")
-                        embedding = None
-
-                    assigned_color = random.choice(PASTEL_COLORS)
-
-                    db_memolet = MemoletModel(
-                        user_id=current_user.id,
-                        conversation_id=conversation.id if create_conversation else None,
-                        text=serialized_text,
-                        keywords=keywords,
-                        embedding=embedding,
-                        color=assigned_color,
-                        is_time_sensitive=is_sensitive,
-                        deprecation_risk=dep_risk,
-                        temporal_anchor=temp_anchor,
-                        validity_horizon_days=validity_days,
-                        is_deprecated=is_dep,
-                        deprecation_reason=dep_reason,
-                        suggested_update=sug_update,
+                else:
+                    # Multi-turn import: consolidate all turns into ONE single memory object
+                    conv_overview = conv_title or (
+                        audited_metadata[0].get("summary") if audited_metadata and audited_metadata[0].get("summary")
+                        else self.generate_deterministic_summary(turns[0].get("user", ""), turns[0].get("ai", ""))
                     )
-                    db.add(db_memolet)
-                    db.commit()
-                    db.refresh(db_memolet)
+                    pair_blocks = []
+                    all_text_for_kws = [conv_overview]
+                    full_text_for_heuristics = []
 
-                    # Update Neo4j Graph with user_id multi-tenancy
-                    try:
-                        graphrag_service.add_concepts_to_graph(neo4j_session, db_memolet, user_id=str(current_user.id))
-                    except Exception as e:
-                        logger.warning(f"Neo4j concept update failed for memolet {db_memolet.id}: {e}")
+                    for idx, turn in enumerate(turns):
+                        u_text = turn.get("user", "").strip()
+                        a_text = turn.get("ai", "").strip()
+                        meta = audited_metadata[idx] if idx < len(audited_metadata) else None
+                        turn_summary = meta.get("summary") if meta and meta.get("summary") else self.generate_deterministic_summary(u_text, a_text)
+                        pair_blocks.append(f"---PAIR---\nSummary: {turn_summary}\nUser: {u_text}\nAI: {a_text}")
+                        all_text_for_kws.extend([u_text, a_text[:200]])
+                        full_text_for_heuristics.append(f"{u_text}\n{a_text}")
 
-                    saved_memolets.append({
-                        "id": str(db_memolet.id),
-                        "text": db_memolet.text,
-                        "summary": summary,
-                        "keywords": keywords,
-                        "color": assigned_color,
-                        "is_time_sensitive": db_memolet.is_time_sensitive,
-                        "deprecation_risk": db_memolet.deprecation_risk,
-                        "temporal_anchor": db_memolet.temporal_anchor,
-                        "validity_horizon_days": db_memolet.validity_horizon_days,
-                        "is_deprecated": db_memolet.is_deprecated,
-                        "deprecation_reason": db_memolet.deprecation_reason,
-                        "suggested_update": db_memolet.suggested_update,
-                    })
+                    serialized_text = f"Overview: {conv_overview}\n" + "\n".join(pair_blocks)
+                    summary = conv_overview
+                    keywords = self.extract_keywords(" ".join(all_text_for_kws))
+
+                    # Unified temporal heuristics across all turns
+                    h_res = temporal_auditor_service.scan_temporal_heuristics("\n".join(full_text_for_heuristics))
+                    is_sensitive = h_res["is_time_sensitive"]
+                    dep_risk = h_res["risk"]
+                    temp_anchor = ", ".join(h_res.get("matched_tech", [])) if is_sensitive else None
+                    validity_days = 180 if is_sensitive else 365
+                    is_dep = any(m.get("is_deprecated", False) for m in audited_metadata) if audited_metadata else False
+                    dep_reason = next((m.get("deprecation_reason") for m in audited_metadata if m and m.get("deprecation_reason")), None) if audited_metadata else None
+                    sug_update = next((m.get("suggested_update") for m in audited_metadata if m and m.get("suggested_update")), None) if audited_metadata else None
+
+                # Generate vector embedding locally
+                try:
+                    embedding = retrieval_service.encode_text(serialized_text)
+                except Exception as e:
+                    logger.warning(f"Embedding generation warning: {e}")
+                    embedding = None
+
+                db_memolet = MemoletModel(
+                    user_id=current_user.id,
+                    conversation_id=conversation.id if create_conversation else None,
+                    text=serialized_text,
+                    keywords=keywords,
+                    embedding=embedding,
+                    color=assigned_color,
+                    is_time_sensitive=is_sensitive,
+                    deprecation_risk=dep_risk,
+                    temporal_anchor=temp_anchor,
+                    validity_horizon_days=validity_days,
+                    is_deprecated=is_dep,
+                    deprecation_reason=dep_reason,
+                    suggested_update=sug_update,
+                )
+                db.add(db_memolet)
+                db.commit()
+                db.refresh(db_memolet)
+
+                # Update Neo4j Graph with user_id multi-tenancy
+                try:
+                    graphrag_service.add_concepts_to_graph(neo4j_session, db_memolet, user_id=str(current_user.id))
+                except Exception as e:
+                    logger.warning(f"Neo4j concept update failed for memolet {db_memolet.id}: {e}")
+
+                saved_memolets.append({
+                    "id": str(db_memolet.id),
+                    "text": db_memolet.text,
+                    "summary": summary,
+                    "keywords": keywords,
+                    "color": assigned_color,
+                    "is_time_sensitive": db_memolet.is_time_sensitive,
+                    "deprecation_risk": db_memolet.deprecation_risk,
+                    "temporal_anchor": db_memolet.temporal_anchor,
+                    "validity_horizon_days": db_memolet.validity_horizon_days,
+                    "is_deprecated": db_memolet.is_deprecated,
+                    "deprecation_reason": db_memolet.deprecation_reason,
+                    "suggested_update": db_memolet.suggested_update,
+                })
 
             try:
                 from app.api.routes.memories import invalidate_user_memolets_cache
